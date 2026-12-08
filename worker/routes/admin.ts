@@ -17,7 +17,7 @@ import {
   TOKEN_REJECTED_MESSAGE,
 } from "../cloudflare";
 import { deleteFiles } from "../storage";
-import { checkCloudflareRoutingMx } from "../dnsCheck";
+import { checkInboundDns, EMPTY_INBOUND_CHECK, type InboundDnsCheck } from "../dnsCheck";
 import { encryptSecret, hashPassword } from "../crypto";
 import { deleteSetting, getSetting, logActivity, putSetting } from "../db";
 import { decryptStoredSecret, getAppSecret } from "../secrets";
@@ -67,6 +67,35 @@ interface DomainListRow extends DomainRow {
 async function workerNameFor(env: Env): Promise<string> {
   const stored = await getSetting(env.DB, "worker_name");
   return (stored || env.WORKER_NAME || "postfinch").trim();
+}
+
+/** Imported domains have no zone here, so DNS is all there is to go on. */
+function inboundStatus(check: InboundDnsCheck): "active" | "connecting" | "error" {
+  if (check.ok) return "active";
+  // Nameservers outside Cloudflare can never deliver: say so instead of "connecting".
+  return check.cloudflareDns ? "connecting" : "error";
+}
+
+/** Stores the result of a DNS check for a domain that has no zone in this account. */
+async function applyInboundDns(
+  env: Env,
+  domainId: string,
+  check: InboundDnsCheck,
+  dnsError: string | null,
+): Promise<DomainRow> {
+  await env.DB.prepare(
+    "UPDATE domains SET routing_enabled = ?, status = ?, dns_records = ?, cf_error = ?, updated_at = ? WHERE id = ?",
+  )
+    .bind(
+      check.ok ? 1 : 0,
+      inboundStatus(check),
+      JSON.stringify(check.records),
+      check.ok ? null : (dnsError ?? check.problem),
+      nowIso(),
+      domainId,
+    )
+    .run();
+  return (await env.DB.prepare("SELECT * FROM domains WHERE id = ?").bind(domainId).first<DomainRow>())!;
 }
 
 function parseDns(domain: DomainRow) {
@@ -361,9 +390,10 @@ adminRoutes.post("/domains", async (c) => {
 });
 
 /**
- * Import a domain Postfinch does not manage: it may be registered elsewhere or
- * live in another Cloudflare account. Only the public MX records matter, so we
- * add the row and check DNS instead of calling the Cloudflare API.
+ * Import a domain Postfinch did not set up itself, by name instead of through the
+ * API. Its nameservers and MX records are read over DNS: Cloudflare only accepts
+ * mail for a domain that is an active zone on Cloudflare, so a domain hosted
+ * elsewhere is stored with that problem shown instead of a false "active".
  */
 adminRoutes.post("/domains/import", async (c) => {
   const body = await c.req.json<{ name?: string }>().catch(() => ({}) as { name?: string });
@@ -383,10 +413,10 @@ adminRoutes.post("/domains/import", async (c) => {
     .first<{ id: string }>();
   if (existing) throw new HTTPException(409, { message: `${name} is already added` });
 
-  let check: { ok: boolean; records: unknown[] } = { ok: false, records: [] };
+  let check: InboundDnsCheck = EMPTY_INBOUND_CHECK;
   let dnsError: string | null = null;
   try {
-    check = await checkCloudflareRoutingMx(name);
+    check = await checkInboundDns(name);
   } catch (error) {
     dnsError = error instanceof Error ? error.message : "DNS lookup failed";
   }
@@ -400,9 +430,9 @@ adminRoutes.post("/domains/import", async (c) => {
     .bind(
       id,
       name,
-      check.ok ? "active" : "connecting",
+      inboundStatus(check),
       check.ok ? 1 : 0,
-      dnsError ?? (check.ok ? null : "No Cloudflare Email Routing MX records found yet"),
+      dnsError ?? (check.ok ? null : check.problem),
       JSON.stringify(check.records),
       now,
       now,
@@ -419,19 +449,8 @@ adminRoutes.post("/domains/:id/retry", async (c) => {
   if (!domain) throw new HTTPException(404, { message: "Domain not found" });
   if (!domain.zone_id) {
     // Nothing to provision for an imported domain — re-check its DNS instead.
-    const check = await checkCloudflareRoutingMx(domain.name);
-    await c.env.DB.prepare(
-      "UPDATE domains SET routing_enabled = ?, status = ?, dns_records = ?, cf_error = NULL, updated_at = ? WHERE id = ?",
-    )
-      .bind(
-        check.ok ? 1 : 0,
-        check.ok ? "active" : "connecting",
-        JSON.stringify(check.records),
-        nowIso(),
-        domain.id,
-      )
-      .run();
-    const updated = (await c.env.DB.prepare("SELECT * FROM domains WHERE id = ?").bind(domain.id).first<DomainRow>())!;
+    const check = await checkInboundDns(domain.name);
+    const updated = await applyInboundDns(c.env, domain.id, check, null);
     return c.json({ domain: domainPayload(updated) });
   }
 
@@ -456,19 +475,8 @@ adminRoutes.post("/domains/:id/verify", async (c) => {
   if (!domain) throw new HTTPException(404, { message: "Domain not found" });
   // Imported domains have no zone in our Cloudflare account: DNS is the only source of truth.
   if (!domain.zone_id) {
-    const check = await checkCloudflareRoutingMx(domain.name);
-    await c.env.DB.prepare(
-      "UPDATE domains SET routing_enabled = ?, status = ?, dns_records = ?, cf_error = NULL, updated_at = ? WHERE id = ?",
-    )
-      .bind(
-        check.ok ? 1 : 0,
-        check.ok ? "active" : "connecting",
-        JSON.stringify(check.records),
-        nowIso(),
-        domain.id,
-      )
-      .run();
-    const updated = (await c.env.DB.prepare("SELECT * FROM domains WHERE id = ?").bind(domain.id).first<DomainRow>())!;
+    const check = await checkInboundDns(domain.name);
+    const updated = await applyInboundDns(c.env, domain.id, check, null);
     return c.json({ domain: domainPayload(updated) });
   }
 

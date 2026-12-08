@@ -203,6 +203,16 @@ Routing is what answers on port 25 for that domain.
 - Apex (`example.com`): routing enabled, MX/SPF added, catch-all set to this Worker.
 - Subdomain (`mail.example.com`): MX/SPF added on the subdomain, then one literal Worker rule per mailbox/alias.
 
+### Importing a domain by name
+
+**Domains → Connect domain** also has an import box: type a domain Postfinch did not provision and it is checked
+over DNS instead of the API. It still has to be an **active zone on Cloudflare** (nameservers
+`*.ns.cloudflare.com`) with Email Routing enabled. Cloudflare's MX edge rejects mail for any domain it has no
+routing entry for with `550 5.1.1 Domain does not exist`, so MX records pointing at
+`route1.mx.cloudflare.net` from another DNS host — a registrar's DNS, or the domain sitting in a different
+Cloudflare account — cannot deliver mail. Postfinch stores such a domain as `error` with that reason instead of
+reporting it as receiving mail. Move the nameservers to Cloudflare and press **Retry** to finish.
+
 Cloudflare's dashboard flow also has an **Email Routing → Settings → Subdomains** entry. Cloudflare's public API for
 Email Routing does not expose that subdomain-registration call, so if Cloudflare refuses to create a rule on a brand-new
 subdomain, add the subdomain once in the dashboard (it writes the same records Postfinch already created) and press
@@ -350,6 +360,7 @@ does, multi-tenant isolation, custom-domain SSL automation.
 | Domain `error` after adding | The message in the red box is Cloudflare's own error; fix permissions and press Retry |
 | Subdomain rules fail | Add the subdomain once in Email Routing → Settings → Subdomains, then Retry |
 | Mail not arriving | Domain status active, MX/SPF present, catch-all points at the Worker, recipient mailbox exists |
+| Senders bounce with `550 5.1.1 Domain does not exist` | The domain is not an active zone on Cloudflare (check its nameservers) or Email Routing is not enabled for it |
 | `SMTP test failed` | Wrong port/TLS pair (465 vs 587), wrong credentials, provider requires a verified From |
 | Sending works but lands in spam | Configure the provider's SPF/DKIM/DMARC for the sending domain |
 | Stored token/SMTP password stops working | The install key was lost (database reset) or `SECRET_KEY` was rotated; re-enter the token and provider passwords |

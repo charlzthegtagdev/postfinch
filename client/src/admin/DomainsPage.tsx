@@ -111,14 +111,16 @@ export function DomainsPage() {
     setModalError("");
     try {
       const data = await apiPost<{ domain: Domain }>("/api/domains/import", { name: importName });
-      toast(
-        data.domain.routing_enabled
-          ? `${data.domain.name} verified — Email Routing is receiving mail`
-          : `${data.domain.name} added — point its MX records at Cloudflare Email Routing`,
-        "success",
-      );
       setImportName("");
-      setAddOpen(false);
+      if (data.domain.routing_enabled) {
+        toast(`${data.domain.name} verified — Email Routing is receiving mail`, "success");
+        setAddOpen(false);
+      } else {
+        // Keep the dialog open: the DNS problem is the reason the check exists.
+        setModalError(
+          data.domain.cf_error ?? `${data.domain.name} added — point its MX records at Cloudflare Email Routing`,
+        );
+      }
       await load();
     } catch (problem) {
       setModalError(problem instanceof Error ? problem.message : "Could not import that domain");
@@ -440,10 +442,12 @@ export function DomainsPage() {
         <InlineError>{modalError}</InlineError>
         <div className="import-domain">
           <div>
-            <strong>Already on Cloudflare Email Routing?</strong>
+            <strong>Domain already on Cloudflare?</strong>
             <p className="muted" style={{ fontSize: 12, margin: "2px 0 0" }}>
-              Domain registered elsewhere, or in another Cloudflare account? Add it by name — Postfinch checks its MX
-              records instead of using the API.
+              Already set up in the Email Routing dashboard, or in another Cloudflare account? Add it by name —
+              Postfinch reads its nameservers and MX records instead of using the API. The domain still has to be an
+              active zone on Cloudflare: MX records pointing at Cloudflare from another DNS host make every message
+              bounce with 550 5.1.1.
             </p>
           </div>
           <div className="import-domain-row">
